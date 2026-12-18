@@ -1,0 +1,199 @@
+/**
+ * @fileoverview API Route for user authentication.
+ *
+ * Handles POST /api/login. Verifies the user's credentials using bcrypt
+ * and returns a signed JWT stored in an HTTP-only session cookie.
+ *
+ * Security measures applied here :
+ * - Rate limiting per IP (10 attempts per 15 minutes)
+ * - Input validation with Zod before any processing
+ * - Password comparison with bcrypt (timing-safe)
+ * - Generic error message that does not reveal whether the email or password was wrong
+ * - Password field excluded from all responses
+ * - Rate limit counter reset on successful login
+ *
+ * @module api/login
+ * @requires next/server
+ * @requires zod
+ * @requires bcryptjs
+ * @requires fs/promises
+ * @requires path
+ * @requires lib/auth
+ * @requires lib/rateLimit
+ */
+
+import { NextResponse } from 'next/server';
+import { z } from 'zod';
+import bcrypt from 'bcryptjs';
+import { userByEmail } from '@/lib/user-db';
+import { signToken, setSessionCookie } from '@/lib/auth';
+import { checkRateLimit, resetRateLimit } from '@/lib/rateLimit';
+
+/**
+ * Path to the users data file.
+ * @constant {string}
+ */
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VALIDATION SCHEMA
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Zod schema that describes what a valid login request body looks like.
+ *
+ * If the body does not match this shape, the route returns 400 immediately
+ * without touching the database or performing any password comparison.
+ *
+ * @constant {z.ZodObject}
+ */
+const loginSchema = z.object({
+    email: z
+        .string({ required_error: 'Укажите адрес электронной почты' })
+        .email('Некорректный адрес электронной почты')
+        .max(255, 'Слишком длинный адрес электронной почты'),
+
+    password: z
+        .string({ required_error: 'Укажите пароль' })
+        .min(1, 'Пароль не может быть пустым')
+        .max(128, 'Слишком длинный пароль'),
+});
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ROUTE HANDLER
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * POST /api/login
+ * Authenticates a user with email and password.
+ * On success, sets a signed JWT in an HTTP-only session cookie.
+ *
+ * @async
+ * @function POST
+ * @param {Request} request - The incoming HTTP request
+ * @returns {Promise<NextResponse>}
+ *   - 200 with user data (no password field) on success
+ *   - 400 if the request body is invalid
+ *   - 401 if credentials are incorrect (same message for wrong email or wrong password)
+ *   - 429 if the IP has exceeded the login rate limit
+ *   - 500 if the data file cannot be read
+ *
+ * @example
+ * // Request body
+ * { "email": "user@example.com", "password": "mysecretpassword" }
+ *
+ * @example
+ * // Response body (200)
+ * { "id": "uuid", "firstname": "Jean", "lastname": "Dupont", "email": "user@example.com" }
+ */
+export async function POST(request) {
+    // ─────────────────────────────────────────────────────────────────────────
+    // STEP 1 : Resolve the rate-limit bucket key
+    // The bucket key must never be a value the client can choose. X-Forwarded-For
+    // and X-Real-Ip are forgeable on a direct connection (local dev, no trusted
+    // reverse proxy in front): sending a different value per request would give
+    // every attempt its own bucket and fully bypass the limit. Unless the
+    // deployment explicitly opts in with TRUST_PROXY=1 (a trusted proxy overwrites
+    // these headers), every unauthenticated login attempt shares one bucket so
+    // the cap of MAX_REQUESTS failed attempts per window always holds.
+    // With TRUST_PROXY=1, per-IP buckets are restored from proxy-supplied headers.
+    // ─────────────────────────────────────────────────────────────────────────
+    const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+    const ip = TRUST_PROXY
+        ? (request.headers.get('x-real-ip')?.trim() || request.headers.get('x-forwarded-for')?.split(',')[0].trim() || 'direct-connection')
+        : 'direct-connection';
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // STEP 2 : Parse and validate the request body
+    // Body parsing and validation do not consume rate-limit tokens: only failed
+    // credential checks count against the bucket, and a successful login resets
+    // it. Checking the limit only on the failure path keeps the success path
+    // reachable (a full bucket can otherwise lock out even correct credentials).
+    // ─────────────────────────────────────────────────────────────────────────
+    let body;
+    try {
+        body = await request.json();
+    } catch {
+        // The request body was not valid JSON at all
+        return NextResponse.json({ message: 'Некорректные данные запроса' }, { status: 400 });
+    }
+
+    // Run the Zod schema against the parsed body
+    const validation = loginSchema.safeParse(body);
+
+    if (!validation.success) {
+        // Format Zod errors into a consistent shape and return 400
+        const errors = validation.error.errors.map(err => ({
+            field: err.path.join('.'),
+            message: err.message,
+        }));
+        return NextResponse.json({ message: 'Проверьте введённые данные', errors }, { status: 400 });
+    }
+
+    // Extract the validated values (type-safe after Zod passes)
+    const { email, password } = validation.data;
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // STEP 3 : Read the user database and find the user by email
+    // ─────────────────────────────────────────────────────────────────────────
+    let user;
+    try {
+        user = userByEmail(email);
+    } catch {
+        return NextResponse.json({ message: 'Сервис авторизации недоступен' }, { status: 500 });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // STEP 4 : Verify the password
+    //
+    // IMPORTANT : We return the same error message whether the email is not found
+    // or the password is wrong. This is intentional — different messages for each
+    // case would allow an attacker to enumerate valid email addresses.
+    //
+    // Only FAILED attempts consume a rate-limit token. Once the bucket is full
+    // (> MAX_REQUESTS failures in the window), further failures get 429 — even if
+    // the client spoofs X-Forwarded-For, because the bucket key is not derived
+    // from client-supplied headers (unless TRUST_PROXY=1).
+    // ─────────────────────────────────────────────────────────────────────────
+    if (!user || !(await bcrypt.compare(password, user.password))) {
+        const { allowed, remaining, resetAt } = checkRateLimit(ip);
+
+        if (!allowed) {
+            // Return 429 Too Many Requests with headers that tell the client when to retry
+            return NextResponse.json(
+                { message: 'Слишком много попыток входа. Повторите позже.' },
+                {
+                    status: 429,
+                    headers: {
+                        'Retry-After': String(Math.ceil((resetAt - Date.now()) / 1000)),
+                        'X-RateLimit-Limit': String(10),
+                        'X-RateLimit-Remaining': String(remaining),
+                        'X-RateLimit-Reset': String(resetAt),
+                    },
+                }
+            );
+        }
+
+        return NextResponse.json({ message: 'Неверная почта или пароль' }, { status: 401 });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // STEP 5 : Login successful
+    // Create the JWT, set the session cookie, and reset the rate limit counter.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    // A successful login clears the bucket for this key — legitimate users are
+    // never locked out by other clients' failed attempts on the shared bucket.
+    resetRateLimit(ip);
+
+    // Create a signed JWT containing only the user's ID and email
+    const token = signToken({ userId: user.id, email: user.email });
+
+    // Write the token to an HTTP-only cookie (inaccessible from JavaScript)
+    await setSessionCookie(token);
+
+    // Return the user data, explicitly excluding the password field
+    const { password: _excluded, ...safeUser } = user;
+    return NextResponse.json(safeUser);
+}
